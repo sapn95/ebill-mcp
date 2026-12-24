@@ -46,12 +46,23 @@ const MAIL_OK = /^(?:noreply@github\.com|[^@\s]+@(?:users\.noreply\.github\.com|
 // the German side — these must not fire on ordinary words — and deliberately
 // broad on anything that names or reaches a person.
 const PERSONAL = [
-  [/\bCH\d{2}[ ]?\d{4}[ ]?\d{4}[ ]?\d{4}[ ]?\d{4}[ ]?\d?/, 'looks like an IBAN'],
+  // Swiss IBAN: CH, two check digits, a five-digit clearing number, then a
+  // twelve-character account field that may hold letters.
+  [/\bCH\d{2}[ ]?\d{4}[ ]?\d[0-9A-Z]{3}[ ]?[0-9A-Z]{4}[ ]?[0-9A-Z]{4}[ ]?[0-9A-Z]?/, 'looks like an IBAN'],
   [/\b756\.\d{4}\.\d{4}\.\d{2}\b/, 'Swiss social-security number'],
   [/\bBE[ ]?\d{5,6}\b/, 'vehicle plate'],
   [/\+41[ ]?\d{2}[ ]?\d{3}[ ]?\d{2}[ ]?\d{2}|\b07[5-9][ ]?\d{3}[ ]?\d{2}[ ]?\d{2}\b/, 'Swiss phone number'],
   [/\b[A-ZÄÖÜ][a-zäöü]+(strasse|gasse|weg|platz)\s+\d{1,3}\b/, 'street address'],
 ];
+
+// Where a lockfile is allowed to say it fetched a package from. Written as what
+// is allowed rather than what is not, and that way round for the same reason the
+// name list below lives outside the repository: the registry this rule is
+// actually about is an internal one, so forbidding it by name would mean writing
+// that name into the public file whose whole job is to keep it out. An allow list
+// needs to know nothing about it. Adding an entry here is the way to permit a
+// second registry — a git dependency, say, which resolves to the forge.
+const REGISTRY_OK = new Set(['registry.npmjs.org']);
 
 // The lockfile used to be skipped wholesale, and it is exactly where an
 // authenticated registry URL ends up. Binary assets are still skipped for the
@@ -122,6 +133,13 @@ const denylist = existsSync(DENYLIST_PATH)
       .filter(l => l && !l.startsWith('#')).map(nfc)
   : null;
 
+// The name a diagnostic may print. A path that contains a denylisted term is
+// shown as its position in the tracked list instead, so no message about it,
+// whatever the category, carries the name it was reported for.
+const shown = e => (denylist || []).some(t => nfc(e.name).includes(t) || nfc(e.bytes).includes(t))
+  ? `<tracked path #${tracked.indexOf(e) + 1}, name withheld>`
+  : e.name;
+
 let bad = 0;
 for (const e of files) {
   // A gitlink is another repository's commit id, not a file here: there is
@@ -140,21 +158,33 @@ for (const e of files) {
   // catch was written to keep quiet about.
   const versions = new Map();
   const note = (body, where) => versions.set(body, versions.has(body) ? `${versions.get(body)}, ${where}` : where);
+  // A copy that exists but cannot be read is not a copy that is absent: the
+  // unread bytes are still eligible for commit or for the tarball. Only a
+  // working copy that is simply gone (deleted from disk) is allowed to be
+  // missing, and only if the index copy was read.
+  let indexUnreadable = false;
+  let workingUnreadable = false;
   if (e.sha) {
-    try { note(execFileSync('git', ['cat-file', 'blob', e.sha], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }), 'index'); } catch { /* object gone */ }
+    try { note(execFileSync('git', ['cat-file', 'blob', e.sha], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }), 'index'); } catch { indexUnreadable = true; }
   }
-  try { note(readFileSync(e.path, 'utf8'), 'working tree'); } catch { /* deleted from disk */ }
+  try { note(readFileSync(e.path, 'utf8'), 'working tree'); } catch (err) { workingUnreadable = err?.code !== 'ENOENT'; }
   // Nothing gets skipped in silence again. A tracked path that yields no
   // readable copy at all is the shape every one of these misses has taken so
   // far, and each time the summary went on to count the file as clean.
   if (!versions.size) {
-    console.log(`FAIL  ${e.name}: tracked, but no copy of it could be read — nothing was scanned`); bad++; continue;
+    console.log(`FAIL  ${shown(e)}: tracked, but no copy of it could be read — nothing was scanned`); bad++; continue;
   }
-  for (const [body, where] of versions) {
+  if (indexUnreadable) { console.log(`FAIL  ${shown(e)}: the staged copy could not be read — only the other copy was scanned`); bad++; }
+  if (workingUnreadable) { console.log(`FAIL  ${shown(e)}: the working copy exists but could not be read — only the staged copy was scanned`); bad++; }
+  for (const [rawBody, where] of versions) {
+    // npm copies a package's own deprecation text into the lockfile, and some of
+    // those texts name a maintainer's address. That is the registry's text, not
+    // ours, and every dependency update regenerates it.
+    const body = e.name === 'package-lock.json' ? rawBody.replace(/^\s*"deprecated": ".*",?$/gm, '') : rawBody;
     // Each copy on its own. Scanning the two of them glued together reported a
     // line number counted through the whole join, so a key on line 4 of a
     // four-line file was announced at line 45 and read like a false positive.
-    const at = `${e.name} (${where})`;
+    const at = `${shown(e)} (${where})`;
     // A source file writes a multi-line postal address as one string with \n in
     // it — two literal characters, not a break. The word-boundary anchors then
     // see `n` running into the capital and match nothing, so an address inside a
@@ -181,6 +211,51 @@ for (const e of files) {
     for (const term of denylist || []) {
       if (nfc(scan).includes(term)) { console.log(`FAIL  ${at}: denylisted term (${term.length} chars)`); bad++; }
     }
+    // A lockfile records a `resolved` URL per package: the registry npm was
+    // pointed at when the file was written, which on a work machine is a
+    // corporate mirror. The lockfile stopped being skipped wholesale precisely
+    // because a registry URL ends up in one — but the rules it was let in for all
+    // look for a credential, and a bare hostname is not one. It is no secret, no
+    // address and no personal detail, so every rule above passed it, and an
+    // internal hostname went out in a public repository in several hundred URLs,
+    // taking CI down with it because a runner cannot resolve that host.
+    // `body`, not `scan`: this reads URLs, and `scan` has had its escapes
+    // flattened to spaces for the benefit of the text rules.
+    //
+    // A regex over the raw text rather than JSON.parse and a walk of the
+    // structure, and that is the deliberate choice of the two. A lockfile
+    // reaches this scan in whatever state it is actually in, which includes not
+    // being valid JSON: a conflicted one mid-merge carries conflict markers, and
+    // the suite below already exercises that case for the other rules. JSON.parse
+    // would throw there, the throw would have to be swallowed, and the file would
+    // stop being checked while the summary went on calling it clean — which is
+    // the one failure this script keeps being bitten by and has a rule of its own
+    // about further up. The structural version would also have to know about
+    // `packages` and about v1's nested `dependencies`, where the regex does not
+    // care how deep anything sits. What it gives up in exchange is a key written
+    // with an escape in it, and npm does not emit one.
+    if (/(^|\/)(package-lock|npm-shrinkwrap)\.json$/.test(e.bytes)) {
+      const strays = new Map();
+      for (const m of body.matchAll(/"resolved"\s*:\s*"([^"]+)"/g)) {
+        let u;
+        try { u = new URL(m[1]); } catch { continue; }
+        // A `file:` or `link:` resolved is a workspace pointer, not a fetch from
+        // a registry, and its host is empty — which is not an allowed registry
+        // either, so it has to be skipped by protocol rather than by name.
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') continue;
+        if (!REGISTRY_OK.has(u.host)) strays.set(u.host, (strays.get(u.host) || 0) + 1);
+      }
+      // Grouped by host: one finding per registry rather than one per package.
+      // The leak was 327 URLs, and 327 identical lines is a wall people scroll
+      // past — the count is the part that says how far it spread.
+      for (const [host, n] of strays) {
+        // The host is named, unlike a secret or an address. By the time this
+        // fires it is already sitting in a tracked file, which is worse than it
+        // being in a log line, and a finding that will not say which registry is
+        // one nobody can act on.
+        console.log(`FAIL  ${at}: ${n} package(s) resolve to ${host}, which is not an allowed registry`); bad++;
+      }
+    }
   }
 }
 
@@ -188,10 +263,15 @@ for (const e of files) {
 // pattern matched `.env` exactly, so `.env.local` and `.env.production` — the
 // ones people actually fill in — went straight past it.
 for (const e of tracked) {
-  if (/(^|\/)(state\.json|\.env(\..+)?|.*token.*cache.*)$/.test(e.bytes) && !/\.env\.(example|sample|template)$/.test(e.bytes)) {
-    console.log(`FAIL  ${e.name}: session/credential file is tracked`); bad++;
+  // The path itself can carry a denylisted name even when the content is
+  // clean. The path is never printed, only that it matched (see shown()).
+  for (const term of denylist || []) {
+    if (nfc(e.name).includes(term)) { console.log(`FAIL  a tracked file path contains a denylisted term (${term.length} chars)`); bad++; }
   }
-  if (/\.(pdf|png|jpg|jpeg)$/i.test(e.bytes)) { console.log(`FAIL  ${e.name}: a tracked document or screenshot — these repos have no reason to hold one`); bad++; }
+  if (/(^|\/)(state\.json|\.env(\..+)?|.*token.*cache.*)$/.test(e.bytes) && !/\.env\.(example|sample|template)$/.test(e.bytes)) {
+    console.log(`FAIL  ${shown(e)}: session/credential file is tracked`); bad++;
+  }
+  if (/\.(pdf|png|jpg|jpeg)$/i.test(e.bytes)) { console.log(`FAIL  ${shown(e)}: a tracked document or screenshot — these repos have no reason to hold one`); bad++; }
 }
 
 // Commits carry an identity too, and no scan of the working tree can see it.

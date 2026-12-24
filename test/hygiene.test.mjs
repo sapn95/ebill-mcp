@@ -5,7 +5,7 @@
 // real script against it.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,10 @@ const SCAN = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'hyg
 // core.quotepath, a signing key or a commit template would each change what the
 // scan sees, and the point of these tests is the default a fresh clone gets.
 const GIT_ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' };
+// Run from inside a git hook, the suite inherits the hook's repository and the
+// committer's identity. Either would point the fixture commands at the wrong
+// repository or override the address each fixture sets.
+for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) delete GIT_ENV[k];
 
 // Assembled at runtime, never written down. The scan matches the AWS key-id
 // shape wherever it finds it — including in this file, which is itself tracked
@@ -146,6 +150,18 @@ describe('the hygiene scan', () => {
     assert.ok(!/github\.com/.test(out), `an SSH remote was read as somebody's address:\n${out}`);
   });
 
+  test('a Swiss IBAN with letters in the account field is caught, spaced or compact', () => {
+    // Assembled at runtime, like the key above.
+    const spaced = ['CH93', '0076', '2AB1', '6238', '5295', '7'].join(' ');
+    const compact = spaced.replace(/ /g, '');
+    for (const text of [spaced, compact]) {
+      const { code, out } = scan(repo({ 'notes.txt': `account ${text}\n` }));
+      assert.equal(code, 1, out);
+      assert.match(out, /looks like an IBAN/);
+      assert.ok(!out.includes(compact.slice(4, 12)), `the number was echoed:\n${out}`);
+    }
+  });
+
   test('an allowed domain worn as a suffix is not an allowed address', () => {
     // In a file this is caught for a reason worth pinning down: what finds an
     // address stops at the second @, so what the rule is handed is the real
@@ -228,6 +244,66 @@ describe('the hygiene scan', () => {
     assert.match(out, /ghost\.txt: tracked, but no copy of it could be read/);
   });
 
+  test('a staged blob that cannot be read fails even when the working copy is clean', () => {
+    const dir = repo({ 'readme.md': 'nothing of interest here\n' });
+    const git = gitIn(dir);
+    const sha = git('hash-object', 'readme.md').stdout.trim();
+    unlinkSync(join(dir, '.git', 'objects', sha.slice(0, 2), sha.slice(2)));
+    const { code, out } = scan(dir);
+    assert.equal(code, 1, `only the working copy was scanned and the gate passed:\n${out}`);
+    assert.match(out, /readme\.md: the staged copy could not be read/);
+  });
+
+  test('a working copy that exists but cannot be read fails; a deleted one does not', () => {
+    const dir = repo({ 'a.txt': 'one\n', 'b.txt': 'two\n' });
+    rmSync(join(dir, 'a.txt'));
+    rmSync(join(dir, 'b.txt'));
+    mkdirSync(join(dir, 'b.txt'));
+    const { code, out } = scan(dir);
+    assert.equal(code, 1, out);
+    assert.match(out, /b\.txt: the working copy exists but could not be read/);
+    assert.doesNotMatch(out, /a\.txt/);
+  });
+
+  test('a denylisted name in a tracked file path is caught, and the path is not printed', () => {
+    const list = join(mkdtempSync(join(tmpdir(), 'mcp-denylist-')), 'denylist.txt');
+    writeFileSync(list, 'Schnürkli\n');
+    const dir = repo({ 'Rechnung-Schnürkli.txt': 'clean content\n' });
+    const { code, out } = scan(dir, list);
+    assert.equal(code, 1, `the file name was never checked:\n${out}`);
+    assert.match(out, /tracked file path contains a denylisted term \(9 chars\)/);
+    assert.ok(!out.includes('Rechnung'), `the path was echoed into the report:\n${out}`);
+  });
+
+  test('no diagnostic about a denylisted path prints the path', () => {
+    const list = join(mkdtempSync(join(tmpdir(), 'mcp-denylist-')), 'denylist.txt');
+    writeFileSync(list, 'Schnürkli\n');
+    // One path per diagnostic: content scan, credential file, screenshot,
+    // unreadable working copy.
+    const dir = repo({
+      'Schnürkli-content.txt': `key ${AWS_KEY}\n`,
+      '.env.Schnürkli': 'X=1\n',
+      'Schnürkli-shot.png': 'x',
+      'Schnürkli-dir.txt': 'x\n',
+    });
+    unlinkSync(join(dir, 'Schnürkli-dir.txt'));
+    mkdirSync(join(dir, 'Schnürkli-dir.txt'));
+    const { code, out } = scan(dir, list);
+    assert.equal(code, 1, out);
+    assert.ok(!out.includes('Schnürkli') && !out.includes('Schnurkli'), `a path was echoed into the report:\n${out}`);
+    assert.match(out, /<tracked path #\d+, name withheld> \(.*\):\d+: /, 'content scan keeps its line number');
+    assert.match(out, /name withheld>: session\/credential file is tracked/);
+    assert.match(out, /name withheld>: a tracked document or screenshot/);
+    assert.match(out, /name withheld>: the working copy exists but could not be read/);
+  });
+
+  test('a path without a denylisted term is still named in diagnostics', () => {
+    const list = join(mkdtempSync(join(tmpdir(), 'mcp-denylist-')), 'denylist.txt');
+    writeFileSync(list, 'Schnürkli\n');
+    const { out } = scan(repo({ 'plain.txt': `key ${AWS_KEY}\n` }), list);
+    assert.match(out, /plain\.txt \(.*\):1: /);
+  });
+
   test('scans the working tree during an unfinished merge, and quietly', () => {
     // A conflicted path is in the index at stages 1 to 3 and at no stage 0, so
     // `git show :path` refuses it — and execFileSync hands git's "fatal:"
@@ -249,5 +325,64 @@ describe('the hygiene scan', () => {
     assert.doesNotMatch(out, /fatal:/, `git's complaints reached the report:\n${out}`);
     assert.equal(code, 1, `the conflicted working tree was never scanned:\n${out}`);
     assert.match(out, /AWS access key/);
+  });
+
+  test('a maintainer address inside a lockfile deprecation text is the registry\'s, not ours', () => {
+    const note = '"deprecated": "contact someone' + '@' + 'maintainer.example.dev",';
+    const ok = scan(repo({ 'package-lock.json': `{\n  ${note}\n}\n` }));
+    assert.equal(ok.code, 0, ok.out);
+    const bad = scan(repo({ 'notes.txt': `${note}\n` }));
+    assert.equal(bad.code, 1, 'only the lockfile is exempt');
+  });
+
+  test('a lockfile resolving to another registry is a finding', () => {
+    // The hole that actually opened, and the reason the rule is shaped as an
+    // allow list. The lockfile was already being scanned — it stopped being
+    // skipped precisely because a registry URL ends up in one — but every rule it
+    // was let in for looks for a credential, and a bare hostname is not one. So
+    // an internal mirror's hostname went out in a public repository, and CI then
+    // failed fetching from a host no runner can resolve.
+    //
+    // example.org rather than anything internal-looking, which is the point: the
+    // check knows nothing about which registries are private, only which one is
+    // permitted, so a perfectly public wrong registry fails it just the same.
+    const MIRROR = 'mirror.example.org';
+    const { code, out } = scan(repo({
+      'package-lock.json': JSON.stringify({
+        name: 'fixture', lockfileVersion: 3,
+        packages: {
+          'node_modules/a': { resolved: `https://${MIRROR}/artifactory/api/npm/npm/a/-/a-1.0.0.tgz` },
+          'node_modules/b': { resolved: `https://${MIRROR}/artifactory/api/npm/npm/b/-/b-2.0.0.tgz` },
+          'node_modules/c': { resolved: 'https://registry.npmjs.org/c/-/c-3.0.0.tgz' },
+        },
+      }, null, 2) + '\n',
+    }));
+    assert.equal(code, 1, `an unexpected registry walked past the scan:\n${out}`);
+    assert.ok(out.includes(`2 package(s) resolve to ${MIRROR}`), `the host and the count are the finding:\n${out}`);
+    // The permitted one is not dragged in with them.
+    assert.doesNotMatch(out, /registry\.npmjs\.org/, `the allowed registry was reported too:\n${out}`);
+    // One line, not one per copy. An unmodified file is the same bytes in the
+    // index and in the working tree, and identical content is scanned once —
+    // worth pinning, because the same finding reported twice reads like two.
+    assert.equal(out.split('not an allowed registry').length - 1, 1, `reported once per copy:\n${out}`);
+  });
+
+  test('a lockfile resolving to the public registry passes', () => {
+    // The other half of an allow list: the ordinary lockfile of a public package
+    // has to go through untouched, or the next person deletes the check instead
+    // of fixing what it caught. The workspace link is here because its host is
+    // empty — not an allowed registry either — so it has to be skipped on its
+    // protocol rather than on its name.
+    const { code, out } = scan(repo({
+      'package-lock.json': JSON.stringify({
+        name: 'fixture', lockfileVersion: 3,
+        packages: {
+          '': { name: 'fixture', version: '1.0.0' },
+          'node_modules/a': { resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz' },
+          'node_modules/w': { resolved: 'file:../w', link: true },
+        },
+      }, null, 2) + '\n',
+    }));
+    assert.equal(code, 0, out);
   });
 });
