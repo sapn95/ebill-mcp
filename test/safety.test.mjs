@@ -75,6 +75,45 @@ describe('it cannot move money', () => {
   });
 });
 
+describe('it reads from the portal and from nowhere else', () => {
+  test('a tab on another origin is not the portal, whatever its address says', async () => {
+    // A second fixture on a port of its own is another origin, and its page has
+    // the portal's own path, so its address says ebill-portal as loudly as an
+    // address can. The reads are relative fetches run inside the chosen tab:
+    // picked by that text, this tab's origin was asked for the bills and its
+    // answer was returned as the user's.
+    const other = await start();
+    const lookalike = await startBrowser(other.page);
+    const s = await startServer({ EBILL_BASE_URL: mock.base, EBILL_CDP: lookalike.cdp });
+    try {
+      const status = await s.call('ebill_status');
+      assert.ok(status.isError, `a tab on another origin was taken for the portal: ${status.raw}`);
+      assert.match(status.raw, /no eBill tab is open/, status.raw);
+      const list = await s.call('ebill_list_bills');
+      assert.ok(list.isError, `bills were read from another origin: ${list.raw}`);
+      const read = other.state.calls.filter(c => c.includes('/ebill-portal/api/'));
+      assert.deepEqual(read, [], `a request went to an origin that is not the portal's: ${read}`);
+    } finally {
+      await s.stop();
+      await lookalike.close();
+      await other.close();
+    }
+  });
+
+  test('a portal address that names no origin is said to be the problem', async () => {
+    // Without a scheme there is nothing to compare a tab with. Reported as the
+    // setting it is, instead of as a tab that is not open.
+    const s = await startServer({ EBILL_BASE_URL: 'ebill-portal.example.invalid', EBILL_CDP: win.cdp });
+    try {
+      const { raw, isError } = await s.call('ebill_status');
+      assert.ok(isError, raw);
+      assert.match(raw, /EBILL_BASE_URL is not an http\(s\) address/, raw);
+    } finally {
+      await s.stop();
+    }
+  });
+});
+
 describe('it says when it cannot know', () => {
   test('an expired banking session is named as one, not reported as an empty archive', async () => {
     mock.state.sessionExpired = true;

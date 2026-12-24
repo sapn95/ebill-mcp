@@ -94,10 +94,28 @@ function playwright() {
   return pwLib;
 }
 
+// Which tab is the portal's. The reads below are relative fetches run inside
+// the tab, so the tab's origin is where they go, and what that origin answers
+// comes back as the user's bills. The test used to be "the address contains
+// ebill-portal", which a path or a query string on any site satisfies: a search
+// page, a link somebody was sent. So it is the origin of EBILL_BASE_URL,
+// compared as an origin and never as text. An address without one (a blank tab,
+// a page of the browser's own) is nobody's.
+const originOf = url => {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.origin : null;
+  } catch { return null; }
+};
+const PORTAL_ORIGIN = originOf(BASE);
+
 // Disconnecting a CDP client leaves the window standing, which is the whole
 // point: one login, many calls. Closing the browser object here does NOT close
 // the user's window — that distinction is what makes this usable at all.
 async function withPortal(fn) {
+  if (!PORTAL_ORIGIN) {
+    throw new Error(`EBILL_BASE_URL is not an http(s) address (${BASE}) — without the portal's origin its tab cannot be told from any other`);
+  }
   const pw = await playwright();
   let browser;
   try {
@@ -108,7 +126,7 @@ async function withPortal(fn) {
   try {
     const ctx = browser.contexts()[0];
     if (!ctx) throw new Error('the browser has no context — is it still starting?');
-    const page = ctx.pages().find(p => p.url().includes('ebill-portal'));
+    const page = ctx.pages().find(p => originOf(p.url()) === PORTAL_ORIGIN);
     if (!page) {
       throw new Error('no eBill tab is open in that window — log in to e-banking and open eBill, then try again');
     }
