@@ -67,6 +67,20 @@ describe('it cannot move money', () => {
       `a caller's string walked out of the archive: ${after}`);
   });
 
+  test('the allow-list itself refuses a path, and nothing is sent', async () => {
+    // The test above never reaches the list: a path-shaped id is turned away by
+    // the id lookup, and it passed with the check in get() deleted. This one
+    // reaches it. `status` goes into the query as it came, and the payments
+    // entry of the list admits no fragment, so a status that carries one
+    // builds a path the list has to refuse. Without the check the request
+    // goes out, and the fixture counts it.
+    const before = mock.state.calls.length;
+    const { raw, isError } = await srv.call('ebill_list_bills', { status: 'open#' });
+    assert.ok(isError, raw);
+    assert.match(raw, /refused: \/ebill-portal\/api\/v1\/payments is not one of the paths this server may read/, raw);
+    assert.deepEqual(mock.state.calls.slice(before), [], 'a path the list refuses was sent all the same');
+  });
+
   test('the fixture would notice a POST, so the assertion above means something', async () => {
     // A test that asserts "only GETs arrived" against a fixture that silently
     // accepted a POST would pass for the wrong reason. It answers 405.
