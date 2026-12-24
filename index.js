@@ -346,27 +346,71 @@ const callTool = async req => {
 async function openWindow(url) {
   const port = Number(new URL(CDP).port || 9222);
   if (await cdpAlive()) return { already_open: true, cdp: CDP };
+  // The launcher below is an eval'd module, and an eval'd module has no file of
+  // its own: Node resolves a bare specifier in it from the directory the process
+  // was started in. A client starts this server from wherever the user happens
+  // to be, so `import('playwright')` found nothing anywhere but in this
+  // package's own directory — or found whatever playwright that directory had,
+  // and pointed a copy nobody locked at the profile holding the session. So the
+  // library is resolved here, from this file, and handed over as a URL.
+  let lib;
+  try {
+    lib = import.meta.resolve('playwright');
+  } catch (e) {
+    throw new Error(`playwright is not installed next to this server — run npm install in its directory (${e.message})`, { cause: e });
+  }
   mkdirSync(PROFILE, { recursive: true, mode: 0o700 });
   // Written as a module, because this package is one: a `require` here fails
-  // outright, and it fails in a detached child with its output thrown away, so
-  // the only symptom is a window that never appears.
+  // outright, and it fails in a detached child, so the only symptom is a window
+  // that never appears.
+  //
+  // The first line is for the time after the window is up. Nobody reads this
+  // process's stderr from then on, and a write to a pipe without a reader is an
+  // 'error' event that ends the process when nothing listens for it — and the
+  // window holding the session goes with it.
   const child = spawn(process.execPath, ['--input-type=module', '-e', `
-    const { chromium } = await import('playwright');
-    const ctx = await chromium.launchPersistentContext(${JSON.stringify(PROFILE)}, {
-      channel: ${JSON.stringify(BROWSER)}, headless: false, locale: 'de-CH',
-      args: ['--remote-debugging-port=${port}'], viewport: null,
-    });
-    await (ctx.pages()[0] ?? await ctx.newPage()).goto(${JSON.stringify(url)});
+    process.stderr.on('error', () => {});
+    try {
+      const { chromium } = await import(${JSON.stringify(lib)});
+      const ctx = await chromium.launchPersistentContext(${JSON.stringify(PROFILE)}, {
+        channel: ${JSON.stringify(BROWSER)}, headless: false, locale: 'de-CH',
+        args: ['--remote-debugging-port=${port}'], viewport: null,
+      });
+      await (ctx.pages()[0] ?? await ctx.newPage()).goto(${JSON.stringify(url)});
+    } catch (e) {
+      process.stderr.write(String(e?.message ?? e), () => process.exit(1));
+    }
     await new Promise(() => {});   // holds the window open for the rest of the session
-  `], { detached: true, stdio: 'ignore', cwd: process.cwd() });
+  `], { detached: true, stdio: ['ignore', 'ignore', 'pipe'], cwd: process.cwd() });
+  // Its stderr is read until the window is up, and only until then. It used to
+  // be thrown away, so a launcher that died at once — no such browser on this
+  // machine, a library that would not load — cost the caller the whole minute
+  // below and an answer that named no cause.
+  let said = '';
+  let ended = null;
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', d => { said = (said + d).slice(-4000); });
+  child.once('error', e => { ended ??= `could not be started (${e.message})`; });
+  child.once('exit', (code, signal) => { ended ??= signal ? `was ended by ${signal}` : `exited with code ${code}`; });
   child.unref();
 
-  const deadline = Date.now() + 60000;
-  while (Date.now() < deadline) {
-    if (await cdpAlive()) return { opened: true, cdp: CDP, next: 'log in to e-banking and open eBill, then call ebill_status' };
-    await new Promise(r => { setTimeout(r, 500); });
+  try {
+    const deadline = Date.now() + 60000;
+    while (Date.now() < deadline) {
+      if (await cdpAlive()) return { opened: true, cdp: CDP, next: 'log in to e-banking and open eBill, then call ebill_status' };
+      if (ended) {
+        // One more turn of the loop for what it wrote on its way out: the exit
+        // can be reported before the last of its stderr has been read.
+        await new Promise(r => { setTimeout(r, 100); });
+        const why = said.replace(/\s+/g, ' ').trim().slice(0, 400) || 'it gave no reason';
+        throw new Error(`the browser launcher ${ended} before a window came up: ${why}`);
+      }
+      await new Promise(r => { setTimeout(r, 500); });
+    }
+    throw new Error(`the window did not come up on ${CDP} within a minute`);
+  } finally {
+    child.stderr.destroy();
   }
-  throw new Error(`the window did not come up on ${CDP} within a minute`);
 }
 
 async function cdpAlive() {

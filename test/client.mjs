@@ -15,9 +15,12 @@ import { tmpdir } from 'node:os';
 
 const ENTRY = join(dirname(fileURLToPath(import.meta.url)), '..', 'index.js');
 
-export async function startServer(env = {}, { timeout = 30000 } = {}) {
+// `cwd` is where the client is said to have started the server from. Left out,
+// it is the repository — the one directory a real client never starts it in.
+export async function startServer(env = {}, { timeout = 30000, cwd } = {}) {
   const scratch = mkdtempSync(join(tmpdir(), 'ebill-test-'));
   const child = spawn(process.execPath, [ENTRY], {
+    cwd,
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
