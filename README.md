@@ -66,8 +66,14 @@ flowchart TD
     class YOU,W you
 ```
 
-No token ever reaches this process. The session lives in the browser and the
-browser applies it, so there is nothing here to leak — and nothing to store.
+The session lives in the browser. The archive is read from inside the tab: the
+browser puts its own cookie on the request, and no line of this server asks for
+it or looks at it. A PDF is the exception: that request is sent from here, with
+the cookie the browser hands over for it. Either way the cookie passes through
+this process, if only in the traffic between the browser and the library that
+drives it. What counts is that it does not leave: nothing here stores it, and no
+answer carries it. A download that fails says why in one line, without the
+request.
 
 ## What it cannot do
 
