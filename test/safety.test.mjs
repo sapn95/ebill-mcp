@@ -11,8 +11,8 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { start } from './mock-ebill.mjs';
-import { startBrowser } from './browser.mjs';
-import { startServer } from './client.mjs';
+import { startBrowser, freePort } from './browser.mjs';
+import { startServer, checkoutWithFakePlaywright } from './client.mjs';
 
 let mock, win, srv;
 
@@ -156,6 +156,46 @@ describe('it says when it cannot know', () => {
       assert.doesNotMatch(raw, /Cannot find package|ERR_MODULE_NOT_FOUND/, raw);
     } finally {
       await s.stop();
+    }
+  });
+
+  test('a launch that dies with a lot to say is quoted from its first line', async () => {
+    // A browser that dies leaves pages of its own log behind the reason. The end
+    // of all that is neither the reason nor readable, and that end was what the
+    // answer quoted, colour codes included.
+    const s = await startServer(
+      { EBILL_CDP: `http://127.0.0.1:${await freePort()}`, EBILL_BROWSER: 'dies-talking' },
+      { entry: checkoutWithFakePlaywright(), timeout: 20000 },
+    );
+    try {
+      const { raw, isError } = await s.call('ebill_open', { url: 'https://example.invalid/login' });
+      assert.ok(isError, raw);
+      assert.match(raw, /before a window came up: browserType\.launchPersistentContext: the reason it died/, raw);
+      assert.ok(!raw.includes('\u001b'), `terminal colours in the answer: ${JSON.stringify(raw)}`);
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('a login page that does not finish loading does not take the window with it', async () => {
+    // playwright gives up on a page after half a minute, which says nothing
+    // about whether somebody is typing into it: a login form is ready long
+    // before the last image on it has answered. The launcher used to end there,
+    // and the window it holds ended with it.
+    const cdp = `http://127.0.0.1:${await freePort()}`;
+    const s = await startServer({ EBILL_CDP: cdp }, { entry: checkoutWithFakePlaywright(), timeout: 20000 });
+    const look = () => fetch(`${cdp}/json/version`).then(r => r.json(), () => null);
+    const wait = ms => new Promise(resolve => { setTimeout(resolve, ms); });
+    try {
+      const { raw, data } = await s.call('ebill_open', { url: 'https://example.invalid/login' });
+      assert.equal(data?.opened, true, raw);
+      for (let i = 0; i < 100 && (await look())?.pageGaveUp === false; i++) await wait(50);
+      // The launcher that ended did so within a few milliseconds of the page.
+      await wait(500);
+      assert.equal((await look())?.pageGaveUp, true, 'the window went away with the page that did not load');
+    } finally {
+      await s.stop();
+      await fetch(`${cdp}/quit`).catch(() => {});
     }
   });
 });

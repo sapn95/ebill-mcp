@@ -32,6 +32,7 @@ import { readFileSync, mkdirSync, openSync, closeSync, writeSync, constants } fr
 import { homedir } from 'node:os';
 import { join, isAbsolute, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
+import { stripVTControlCharacters } from 'node:util';
 
 const PKG = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
@@ -361,13 +362,18 @@ async function openWindow(url) {
   }
   mkdirSync(PROFILE, { recursive: true, mode: 0o700 });
   // Written as a module, because this package is one: a `require` here fails
-  // outright, and it fails in a detached child, so the only symptom is a window
-  // that never appears.
+  // outright.
   //
   // The first line is for the time after the window is up. Nobody reads this
   // process's stderr from then on, and a write to a pipe without a reader is an
   // 'error' event that ends the process when nothing listens for it — and the
   // window holding the session goes with it.
+  //
+  // Only a launch that failed ends this process; a page that failed does not.
+  // `goto` gives up after half a minute on a page that is still loading, and a
+  // login form can be in use by then while one image on it never answers. Ending
+  // here would close the window under the person typing into it. A page that
+  // really did not load shows the browser's own error, in a window that stays.
   const child = spawn(process.execPath, ['--input-type=module', '-e', `
     process.stderr.on('error', () => {});
     try {
@@ -376,7 +382,8 @@ async function openWindow(url) {
         channel: ${JSON.stringify(BROWSER)}, headless: false, locale: 'de-CH',
         args: ['--remote-debugging-port=${port}'], viewport: null,
       });
-      await (ctx.pages()[0] ?? await ctx.newPage()).goto(${JSON.stringify(url)});
+      const page = ctx.pages()[0] ?? await ctx.newPage();
+      await page.goto(${JSON.stringify(url)}).catch(() => {});
     } catch (e) {
       process.stderr.write(String(e?.message ?? e), () => process.exit(1));
     }
@@ -385,11 +392,13 @@ async function openWindow(url) {
   // Its stderr is read until the window is up, and only until then. It used to
   // be thrown away, so a launcher that died at once — no such browser on this
   // machine, a library that would not load — cost the caller the whole minute
-  // below and an answer that named no cause.
+  // below and an answer that named no cause. What is kept is the start: the
+  // reason is playwright's first line, and pages of the browser's own log can
+  // follow it.
   let said = '';
   let ended = null;
   child.stderr.setEncoding('utf8');
-  child.stderr.on('data', d => { said = (said + d).slice(-4000); });
+  child.stderr.on('data', d => { said = (said + d).slice(0, 4000); });
   child.once('error', e => { ended ??= `could not be started (${e.message})`; });
   child.once('exit', (code, signal) => { ended ??= signal ? `was ended by ${signal}` : `exited with code ${code}`; });
   child.unref();
@@ -402,7 +411,7 @@ async function openWindow(url) {
         // One more turn of the loop for what it wrote on its way out: the exit
         // can be reported before the last of its stderr has been read.
         await new Promise(r => { setTimeout(r, 100); });
-        const why = said.replace(/\s+/g, ' ').trim().slice(0, 400) || 'it gave no reason';
+        const why = stripVTControlCharacters(said).replace(/\s+/g, ' ').trim().slice(0, 400) || 'it gave no reason';
         throw new Error(`the browser launcher ${ended} before a window came up: ${why}`);
       }
       await new Promise(r => { setTimeout(r, 500); });
