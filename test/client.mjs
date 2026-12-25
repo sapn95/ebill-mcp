@@ -32,13 +32,23 @@ export function checkoutWithFakePlaywright() {
 
 // `cwd` is where the client is said to have started the server from. Left out,
 // it is the repository — the one directory a real client never starts it in.
-export async function startServer(env = {}, { timeout = 30000, cwd, entry = ENTRY } = {}) {
+//
+// `maxFileBlocks` is how large a file the server may write, in the blocks of the
+// shell's `ulimit -f` (512 bytes or 1 KiB, depending on the shell). A write past
+// it fails halfway, the way a full disk fails one. `exec` keeps the child this
+// helper talks to the server itself and not a shell around it.
+export async function startServer(env = {}, { timeout = 30000, cwd, entry = ENTRY, maxFileBlocks } = {}) {
   const scratch = mkdtempSync(join(tmpdir(), 'ebill-test-'));
-  const child = spawn(process.execPath, [entry], {
+  const [cmd, args] = maxFileBlocks
+    ? ['sh', ['-c', `ulimit -f ${maxFileBlocks} && exec "$0" "$@"`, process.execPath, entry]]
+    : [process.execPath, [entry]];
+  const child = spawn(cmd, args, {
     cwd,
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
+      // The coverage file is a file too: under the limit it would be cut off.
+      ...(maxFileBlocks ? { NODE_V8_COVERAGE: '' } : {}),
       EBILL_BASE_URL: 'http://127.0.0.1:1',   // refused, not the real portal
       EBILL_CDP: 'http://127.0.0.1:1',        // refused, not a real browser
       EBILL_BANK_URL: '',                     // set-and-empty: there is no bank here

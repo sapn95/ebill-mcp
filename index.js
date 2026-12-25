@@ -28,7 +28,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { readFileSync, mkdirSync, openSync, closeSync, writeSync, lstatSync, constants } from 'node:fs';
+import { readFileSync, mkdirSync, openSync, closeSync, writeSync, lstatSync, rmSync, constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, isAbsolute, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -216,18 +216,35 @@ async function fetchPdf(ctx, id, fileName) {
 // EEXIST: ebill_download_all promises that it never overwrites, and O_EXCL is
 // the one way to keep that against a file that appears while the PDF is on its
 // way.
+//
+// A name that is taken counts as a bill that is there, so a file this server
+// named and could not finish (a full disk, a share that went away) may not keep
+// its name. Left behind, half a bill would be skipped as `exists` by every later
+// run, and nobody opens a bill that is said to be there. Closing belongs to the
+// attempt: some file systems only say then that the bytes did not fit.
 function writeFile(path, bytes, { replace = false } = {}) {
   if (!isAbsolute(path)) throw new Error(`output path must be absolute: ${path}`);
   mkdirSync(dirname(path), { recursive: true });
   const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | (replace ? constants.O_TRUNC : constants.O_EXCL) | constants.O_NOFOLLOW, 0o600);
   try {
-    let off = 0;
-    while (off < bytes.length) {
-      const n = writeSync(fd, bytes, off, bytes.length - off);
-      if (!n) throw new Error(`write stalled at ${off}/${bytes.length} bytes`);
-      off += n;
+    try {
+      let off = 0;
+      while (off < bytes.length) {
+        const n = writeSync(fd, bytes, off, bytes.length - off);
+        if (!n) throw new Error(`write stalled at ${off}/${bytes.length} bytes`);
+        off += n;
+      }
+    } finally { closeSync(fd); }
+  } catch (e) {
+    if (replace) throw e;
+    // O_EXCL made this file this call's own, so nobody else's goes with it.
+    let left = null;
+    try { rmSync(path, { force: true }); } catch (r) { left = r; }
+    if (left) {
+      throw new Error(`${e.message}; the part of it that was written could not be removed either (${left.code}): delete ${path}, or the next run takes it for the whole bill`, { cause: e });
     }
-  } finally { closeSync(fd); }
+    throw e;
+  }
 }
 
 // Whether anything at all has that name: a file, a directory, a link that

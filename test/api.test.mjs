@@ -224,6 +224,34 @@ describe('downloads', () => {
     for (const f of readdirSync(dir)) assert.equal(readFileSync(join(dir, f), 'latin1'), PDF_BYTES, f);
   });
 
+  test('a bill that could not be written to its end leaves no file, and the next run fetches it', async () => {
+    // A name that is taken counts as a bill that is there. So half a PDF under
+    // that name was half a PDF for good: the run that wrote it called it failed,
+    // and every run after it called it `exists`.
+    const dir = mkdtempSync(join(tmpdir(), 'ebill-half-'));
+    const whole = `%PDF-1.7 ${'x'.repeat(20000)}\n%%EOF\n`;
+    const { state, base } = mock;
+    const cramped = await startServer({ EBILL_BASE_URL: base, EBILL_CDP: win.cdp }, { maxFileBlocks: 4 });
+    state.pdfBody = whole;
+    try {
+      const first = await cramped.call('ebill_download_all', { output_dir: dir });
+      assert.equal(first.data.saved, 0, first.raw);
+      assert.deepEqual(first.data.failed.map(x => x.id).sort(), ['bc-001', 'bc-002'], first.raw);
+      assert.deepEqual(readdirSync(dir), [], 'half a bill was left under the name of a whole one');
+
+      // The same call once there is room again: this is the retry `failed` asks for.
+      const again = await srv.call('ebill_download_all', { output_dir: dir });
+      assert.equal(again.data.saved, 2, again.raw);
+      assert.deepEqual(again.data.failed, [], again.raw);
+      const files = readdirSync(dir).sort();
+      assert.deepEqual(files, ['2026-07-04_bc-001.pdf', '2026-07-11_bc-002.pdf']);
+      for (const f of files) assert.equal(readFileSync(join(dir, f), 'latin1'), whole, `${f} is not the whole PDF`);
+    } finally {
+      state.pdfBody = PDF_BYTES;
+      await cramped.stop();
+    }
+  });
+
   test('download_bill still replaces the file the caller named', async () => {
     // The other half of the rule: a path the caller chose is the caller's to
     // overwrite. Only the names this server makes up are never written twice.
