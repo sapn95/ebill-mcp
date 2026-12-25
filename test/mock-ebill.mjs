@@ -44,6 +44,8 @@ export function start() {
     pdfMissingFor: null,
     pdfBody: PDF_BYTES,
     pdfType: 'application/pdf',
+    // Give the page a <base>, so that a relative address in it leads elsewhere.
+    pageBase: null,
   };
 
   const send = (res, code, body, type = 'application/json') => {
@@ -104,7 +106,8 @@ export function start() {
     // A UI route is a document, because that is what the automation attaches to:
     // the tab has to be a page it can run a fetch from, and a JSON body is not.
     if (p.startsWith('/ebill-portal/ui/')) {
-      return send(res, 200, '<!doctype html><title>eBill</title><body>fixture</body>', 'text/html; charset=utf-8');
+      const base = state.pageBase ? `<base href="${state.pageBase}">` : '';
+      return send(res, 200, `<!doctype html><title>eBill</title>${base}<body>fixture</body>`, 'text/html; charset=utf-8');
     }
     // The trap, and the reason this fixture exists at all: everything else under
     // the app's prefix is 200 + the shell, never a 404.

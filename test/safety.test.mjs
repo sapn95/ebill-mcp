@@ -89,6 +89,7 @@ describe('it reads from the portal and from nowhere else', () => {
       const status = await s.call('ebill_status');
       assert.ok(status.isError, `a tab on another origin was taken for the portal: ${status.raw}`);
       assert.match(status.raw, /no eBill tab is open/, status.raw);
+      assert.ok(status.raw.includes(mock.base), `the answer does not say which origin was looked for: ${status.raw}`);
       const list = await s.call('ebill_list_bills');
       assert.ok(list.isError, `bills were read from another origin: ${list.raw}`);
       const read = other.state.calls.filter(c => c.includes('/ebill-portal/api/'));
@@ -96,6 +97,29 @@ describe('it reads from the portal and from nowhere else', () => {
     } finally {
       await s.stop();
       await lookalike.close();
+      await other.close();
+    }
+  });
+
+  test('a read goes to the portal even when the page would send it elsewhere', async () => {
+    // The tab is chosen once per call and a listing is several reads long. A
+    // tab that moves to another origin in between cannot be timed from a test,
+    // but it goes wrong in the same place as this page: an address that leaves
+    // the origin to the document. The <base> here points at the other fixture.
+    const portal = await start();
+    const other = await start();
+    portal.state.pageBase = `${other.base}/`;
+    const window_ = await startBrowser(portal.page);
+    const s = await startServer({ EBILL_BASE_URL: portal.base, EBILL_CDP: window_.cdp });
+    try {
+      const { raw, data } = await s.call('ebill_list_bills');
+      assert.equal(data?.count, 3, raw);
+      const strays = other.state.calls.filter(c => c.includes('/ebill-portal/api/'));
+      assert.deepEqual(strays, [], `a read followed the page to another origin: ${strays}`);
+    } finally {
+      await s.stop();
+      await window_.close();
+      await portal.close();
       await other.close();
     }
   });
