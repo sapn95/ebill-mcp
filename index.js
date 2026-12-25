@@ -28,7 +28,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { readFileSync, mkdirSync, openSync, closeSync, writeSync, lstatSync, rmSync, constants } from 'node:fs';
+import { readFileSync, mkdirSync, openSync, closeSync, writeSync, lstatSync, unlinkSync, constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, isAbsolute, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -239,8 +239,8 @@ function writeFile(path, bytes, { replace = false } = {}) {
     if (replace) throw e;
     // O_EXCL made this file this call's own, so nobody else's goes with it.
     let left = null;
-    try { rmSync(path, { force: true }); } catch (r) { left = r; }
-    if (left) {
+    try { unlinkSync(path); } catch (u) { left = u; }
+    if (left && left.code !== 'ENOENT') {
       throw new Error(`${e.message}; the part of it that was written could not be removed either (${left.code}): delete ${path}, or the next run takes it for the whole bill`, { cause: e });
     }
     throw e;
