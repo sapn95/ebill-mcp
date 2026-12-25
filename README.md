@@ -66,11 +66,14 @@ flowchart TD
     class YOU,W you
 ```
 
-The session lives in the browser. The archive is read from inside the tab,
-where the browser applies its own cookie and this process never sees it. A PDF
-is the exception: that request leaves from here, with the cookie the browser
-hands over for it. Nothing stores it, and no answer carries it — a download
-that fails says why in one line, without the request.
+The session lives in the browser. The archive is read from inside the tab: the
+browser puts its own cookie on the request, and no line of this server asks for
+it or looks at it. A PDF is the exception: that request is sent from here, with
+the cookie the browser hands over for it. Either way the cookie passes through
+this process, if only in the traffic between the browser and the library that
+drives it. What counts is that it does not leave: nothing stores it, and no
+answer carries it. A download that fails says why in one line, without the
+request.
 
 ## What it cannot do
 

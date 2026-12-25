@@ -165,7 +165,7 @@ async function get(page, path) {
   // the call: the browser hands no answer over across origins.
   const r = await page.evaluate(async address => {
     // credentials: 'include' has the browser put its session cookie on the
-    // request, so the cookie stays in the browser. fetchPdf is the exception.
+    // request. Nothing here asks for the cookie; fetchPdf is the exception.
     const res = await fetch(address, { credentials: 'include', headers: { Accept: 'application/json' } });
     const text = await res.text();
     return { status: res.status, type: res.headers.get('content-type') || '', text };
