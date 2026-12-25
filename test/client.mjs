@@ -10,14 +10,32 @@ import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, copyFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
-const ENTRY = join(dirname(fileURLToPath(import.meta.url)), '..', 'index.js');
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const ENTRY = join(ROOT, 'index.js');
 
-export async function startServer(env = {}, { timeout = 30000 } = {}) {
+// A checkout of this server that finds test/fake-playwright.mjs where the real
+// library would be. It is for what ebill_open does after the library was found:
+// the real one opens a visible window, and that needs a display.
+export function checkoutWithFakePlaywright() {
+  const dir = mkdtempSync(join(tmpdir(), 'ebill-checkout-'));
+  const lib = join(dir, 'node_modules', 'playwright');
+  mkdirSync(lib, { recursive: true });
+  for (const f of ['index.js', 'package.json']) copyFileSync(join(ROOT, f), join(dir, f));
+  symlinkSync(join(ROOT, 'node_modules', '@modelcontextprotocol'), join(dir, 'node_modules', '@modelcontextprotocol'));
+  writeFileSync(join(lib, 'package.json'), JSON.stringify({ name: 'playwright', exports: './index.mjs' }));
+  copyFileSync(join(ROOT, 'test', 'fake-playwright.mjs'), join(lib, 'index.mjs'));
+  return join(dir, 'index.js');
+}
+
+// `cwd` is where the client is said to have started the server from. Left out,
+// it is the repository — the one directory a real client never starts it in.
+export async function startServer(env = {}, { timeout = 30000, cwd, entry = ENTRY } = {}) {
   const scratch = mkdtempSync(join(tmpdir(), 'ebill-test-'));
-  const child = spawn(process.execPath, [ENTRY], {
+  const child = spawn(process.execPath, [entry], {
+    cwd,
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,

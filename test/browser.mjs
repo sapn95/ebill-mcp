@@ -19,7 +19,7 @@ import { createServer } from 'node:net';
 // avoid two suites racing for 9222, and a hard-coded port would also collide
 // with a real logged-in window on the developer's own machine — which is the
 // one collision that could point a test at a bank.
-const freePort = () => new Promise(resolve => {
+export const freePort = () => new Promise(resolve => {
   const s = createServer();
   s.listen(0, '127.0.0.1', () => {
     const { port } = s.address();

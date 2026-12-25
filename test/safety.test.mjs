@@ -7,9 +7,12 @@
 // property of the program.
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { start } from './mock-ebill.mjs';
-import { startBrowser } from './browser.mjs';
-import { startServer } from './client.mjs';
+import { startBrowser, freePort } from './browser.mjs';
+import { startServer, checkoutWithFakePlaywright } from './client.mjs';
 
 let mock, win, srv;
 
@@ -124,6 +127,76 @@ describe('it says when it cannot know', () => {
     const plain = await srv.call('ebill_open', { url: 'http://example.invalid/login' });
     assert.ok(plain.isError, 'a plain-http bank login was accepted');
     assert.match(plain.raw, /non-https/, plain.raw);
+  });
+
+  test('the launcher finds its browser library from any directory, and a launch that fails says why at once', async () => {
+    // A client starts this server from wherever the user happens to be, and the
+    // launcher is an eval'd module: Node resolves a bare specifier in one from
+    // the working directory. So the server is started from an empty directory
+    // here, which is where `import('playwright')` used to find nothing — in a
+    // detached child whose output was thrown away, so the tool sat out its
+    // whole minute and then blamed the window.
+    //
+    // No browser is started by this, on any machine: the channel does not
+    // exist, and playwright refuses an unknown channel before it looks for an
+    // executable. That refusal is the proof. It names the channel, and only
+    // playwright was told the channel, so the launcher found the library and
+    // got as far as asking it for a browser; and it is here in seconds, so a
+    // launcher that dies is reported as one instead of being waited for.
+    const elsewhere = mkdtempSync(join(tmpdir(), 'ebill-cwd-'));
+    const s = await startServer(
+      { EBILL_BASE_URL: mock.base, EBILL_BROWSER: 'ebill-test-no-such-channel' },
+      { cwd: elsewhere, timeout: 20000 },
+    );
+    try {
+      const { raw, isError } = await s.call('ebill_open', { url: 'https://example.invalid/login' });
+      assert.ok(isError, raw);
+      assert.match(raw, /ebill-test-no-such-channel/, raw);
+      assert.match(raw, /before a window came up/, raw);
+      assert.doesNotMatch(raw, /Cannot find package|ERR_MODULE_NOT_FOUND/, raw);
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('a launch that dies with a lot to say is quoted from its first line', async () => {
+    // A browser that dies leaves pages of its own log behind the reason. The end
+    // of all that is neither the reason nor readable, and that end was what the
+    // answer quoted, colour codes included.
+    const s = await startServer(
+      { EBILL_CDP: `http://127.0.0.1:${await freePort()}`, EBILL_BROWSER: 'dies-talking' },
+      { entry: checkoutWithFakePlaywright(), timeout: 20000 },
+    );
+    try {
+      const { raw, isError } = await s.call('ebill_open', { url: 'https://example.invalid/login' });
+      assert.ok(isError, raw);
+      assert.match(raw, /before a window came up: browserType\.launchPersistentContext: the reason it died/, raw);
+      assert.ok(!raw.includes('\u001b'), `terminal colours in the answer: ${JSON.stringify(raw)}`);
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('a login page that does not finish loading does not take the window with it', async () => {
+    // playwright gives up on a page after half a minute, which says nothing
+    // about whether somebody is typing into it: a login form is ready long
+    // before the last image on it has answered. The launcher used to end there,
+    // and the window it holds ended with it.
+    const cdp = `http://127.0.0.1:${await freePort()}`;
+    const s = await startServer({ EBILL_CDP: cdp }, { entry: checkoutWithFakePlaywright(), timeout: 20000 });
+    const look = () => fetch(`${cdp}/json/version`).then(r => r.json(), () => null);
+    const wait = ms => new Promise(resolve => { setTimeout(resolve, ms); });
+    try {
+      const { raw, data } = await s.call('ebill_open', { url: 'https://example.invalid/login' });
+      assert.equal(data?.opened, true, raw);
+      for (let i = 0; i < 100 && (await look())?.pageGaveUp === false; i++) await wait(50);
+      // The launcher that ended did so within a few milliseconds of the page.
+      await wait(500);
+      assert.equal((await look())?.pageGaveUp, true, 'the window went away with the page that did not load');
+    } finally {
+      await s.stop();
+      await fetch(`${cdp}/quit`).catch(() => {});
+    }
   });
 });
 
