@@ -5,7 +5,7 @@
 // EBILL_CDP at a throwaway browser, and EBILL_BANK_URL is set to empty.
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, statSync, mkdtempSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, statSync, mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { start, PDF_BYTES } from './mock-ebill.mjs';
@@ -188,6 +188,78 @@ describe('downloads', () => {
     assert.equal(data.skipped[0].id, 'bc-003');
     const written = readdirSync(dir).sort();
     assert.deepEqual(written, ['2026-07-04_bc-001.pdf', '2026-07-11_bc-002.pdf']);
+  });
+
+  test('download_all leaves a file that is already there alone, and does not ask for it again', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ebill-again-'));
+    await srv.call('ebill_download_all', { output_dir: dir });
+    // Somebody annotated one of them in between. A second run that fetched
+    // everything again replaced it, while the description said it would not.
+    const kept = join(dir, '2026-07-04_bc-001.pdf');
+    writeFileSync(kept, 'a note the user left');
+    const before = mock.state.calls.length;
+    const { data } = await srv.call('ebill_download_all', { output_dir: dir });
+    assert.equal(data.saved, 0, JSON.stringify(data));
+    assert.deepEqual(data.failed, [], JSON.stringify(data));
+    assert.deepEqual(
+      data.skipped.filter(x => x.why === 'exists').map(x => x.id).sort(),
+      ['bc-001', 'bc-002'], JSON.stringify(data));
+    assert.equal(readFileSync(kept, 'utf8'), 'a note the user left', 'an existing file was replaced');
+    const asked = mock.state.calls.slice(before).filter(c => c.includes('payment-pdfs'));
+    assert.deepEqual(asked, [], `fetched a bill that was already on disk: ${asked}`);
+  });
+
+  test('two download_all runs at once save each bill once and never write over each other', async () => {
+    // Both runs find the directory empty and both fetch. Whichever comes
+    // second to a file must find it taken, not truncate it under the first.
+    const dir = mkdtempSync(join(tmpdir(), 'ebill-twice-'));
+    const [a, b] = await Promise.all([
+      srv.call('ebill_download_all', { output_dir: dir }),
+      srv.call('ebill_download_all', { output_dir: dir }),
+    ]);
+    assert.deepEqual([...a.data.failed, ...b.data.failed], [], `${a.raw}\n${b.raw}`);
+    assert.equal(a.data.saved + b.data.saved, 2, `${a.raw}\n${b.raw}`);
+    const taken = [...a.data.skipped, ...b.data.skipped].filter(x => x.why === 'exists').map(x => x.id).sort();
+    assert.deepEqual(taken, ['bc-001', 'bc-002'], `${a.raw}\n${b.raw}`);
+    for (const f of readdirSync(dir)) assert.equal(readFileSync(join(dir, f), 'latin1'), PDF_BYTES, f);
+  });
+
+  test('a bill that could not be written to its end leaves no file, and the next run fetches it', async () => {
+    // A name that is taken counts as a bill that is there. So half a PDF under
+    // that name was half a PDF for good: the run that wrote it called it failed,
+    // and every run after it called it `exists`.
+    const dir = mkdtempSync(join(tmpdir(), 'ebill-half-'));
+    const whole = `%PDF-1.7 ${'x'.repeat(20000)}\n%%EOF\n`;
+    const { state, base } = mock;
+    const cramped = await startServer({ EBILL_BASE_URL: base, EBILL_CDP: win.cdp }, { maxFileBlocks: 4 });
+    state.pdfBody = whole;
+    try {
+      const first = await cramped.call('ebill_download_all', { output_dir: dir });
+      assert.equal(first.data.saved, 0, first.raw);
+      assert.deepEqual(first.data.failed.map(x => x.id).sort(), ['bc-001', 'bc-002'], first.raw);
+      assert.deepEqual(readdirSync(dir), [], 'half a bill was left under the name of a whole one');
+
+      // The same call once there is room again: this is the retry `failed` asks for.
+      const again = await srv.call('ebill_download_all', { output_dir: dir });
+      assert.equal(again.data.saved, 2, again.raw);
+      assert.deepEqual(again.data.failed, [], again.raw);
+      const files = readdirSync(dir).sort();
+      assert.deepEqual(files, ['2026-07-04_bc-001.pdf', '2026-07-11_bc-002.pdf']);
+      for (const f of files) assert.equal(readFileSync(join(dir, f), 'latin1'), whole, `${f} is not the whole PDF`);
+    } finally {
+      state.pdfBody = PDF_BYTES;
+      await cramped.stop();
+    }
+  });
+
+  test('download_bill still replaces the file the caller named', async () => {
+    // The other half of the rule: a path the caller chose is the caller's to
+    // overwrite. Only the names this server makes up are never written twice.
+    const dest = join(out, 'named.pdf');
+    writeFileSync(dest, 'something older');
+    const { data, isError } = await srv.call('ebill_download_bill', { bill_id: 'bc-002', output_path: dest });
+    assert.ok(!isError, JSON.stringify(data));
+    assert.equal(readFileSync(dest, 'latin1'), PDF_BYTES);
   });
 
   test('one failure does not end the run', async () => {

@@ -28,7 +28,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { readFileSync, mkdirSync, openSync, closeSync, writeSync, constants } from 'node:fs';
+import { readFileSync, mkdirSync, openSync, closeSync, writeSync, lstatSync, unlinkSync, constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, isAbsolute, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -233,21 +233,54 @@ async function fetchPdf(ctx, id, fileName) {
   return body;
 }
 
-// 0600, and O_EXCL-less on purpose: an existing file is overwritten only when
-// the caller named it. A bill is somebody's payment history and has no business
-// being world-readable in a downloads folder.
-function writeFile(path, bytes) {
+// 0600: a bill is somebody's payment history and has no business being
+// world-readable in a downloads folder. An existing file is overwritten only
+// when the caller named it (`replace`, which is ebill_download_bill). Where
+// this server chose the name, the file is created or the call fails with
+// EEXIST: ebill_download_all promises that it never overwrites, and O_EXCL is
+// the one way to keep that against a file that appears while the PDF is on its
+// way.
+//
+// A name that is taken counts as a bill that is there, so a file this server
+// named and could not finish (a full disk, a share that went away) may not keep
+// its name. Left behind, half a bill would be skipped as `exists` by every later
+// run, and nobody opens a bill that is said to be there. Closing belongs to the
+// attempt: some file systems only say then that the bytes did not fit.
+function writeFile(path, bytes, { replace = false } = {}) {
   if (!isAbsolute(path)) throw new Error(`output path must be absolute: ${path}`);
   mkdirSync(dirname(path), { recursive: true });
-  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
+  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | (replace ? constants.O_TRUNC : constants.O_EXCL) | constants.O_NOFOLLOW, 0o600);
   try {
-    let off = 0;
-    while (off < bytes.length) {
-      const n = writeSync(fd, bytes, off, bytes.length - off);
-      if (!n) throw new Error(`write stalled at ${off}/${bytes.length} bytes`);
-      off += n;
+    try {
+      let off = 0;
+      while (off < bytes.length) {
+        const n = writeSync(fd, bytes, off, bytes.length - off);
+        if (!n) throw new Error(`write stalled at ${off}/${bytes.length} bytes`);
+        off += n;
+      }
+    } finally { closeSync(fd); }
+  } catch (e) {
+    if (replace) throw e;
+    // O_EXCL made this file this call's own, so nobody else's goes with it.
+    let left = null;
+    try { unlinkSync(path); } catch (u) { left = u; }
+    if (left && left.code !== 'ENOENT') {
+      throw new Error(`${e.message}; the part of it that was written could not be removed either (${left.code}): delete ${path}, or the next run takes it for the whole bill`, { cause: e });
     }
-  } finally { closeSync(fd); }
+    throw e;
+  }
+}
+
+// Whether anything at all has that name: a file, a directory, a link that
+// leads nowhere. Any of them means the name is taken.
+function present(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (e) {
+    if (e.code === 'ENOENT') return false;
+    throw e;
+  }
 }
 
 // --- tools -------------------------------------------------------------------
@@ -334,7 +367,7 @@ const callTool = async req => {
       if (!found) throw new Error(`no bill with id ${JSON.stringify(id).slice(0, 60)} in the archive`);
       if (!found.document) throw new Error(`bill ${id} has no document — eBill delivered it without one`);
       const bytes = await fetchPdf(ctx, found.id, found.document);
-      writeFile(String(args.output_path ?? ''), bytes);
+      writeFile(String(args.output_path ?? ''), bytes, { replace: true });
       return text({ saved: args.output_path, bytes: bytes.length, biller: found.biller, delivered: found.delivered });
     }
 
@@ -347,9 +380,16 @@ const callTool = async req => {
         if (!b.document) { skipped.push({ id: b.id, why: 'no document' }); continue; }
         const dest = join(dir, `${b.delivered}_${b.id}.pdf`);
         try {
+          // What the description promises, and what makes a second run cheap:
+          // a bill that is already there is not asked for again over the
+          // banking session, and whatever the user did to that file stays.
+          if (present(dest)) { skipped.push({ id: b.id, why: 'exists' }); continue; }
           writeFile(dest, await fetchPdf(ctx, b.id, b.document));
           saved.push(dest);
         } catch (e) {
+          // It appeared while the PDF was being fetched — a second run going
+          // at the same time, most likely. Left alone like any other.
+          if (e?.code === 'EEXIST') { skipped.push({ id: b.id, why: 'exists' }); continue; }
           // One failure is not the end of the run: an archive is worth having
           // in part, and the ones that failed are named so they can be retried.
           failed.push({ id: b.id, biller: b.biller, why: e.message });
