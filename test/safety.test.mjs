@@ -55,10 +55,10 @@ describe('it cannot move money', () => {
     assert.deepEqual(touched, [], `reached something that changes state: ${touched}`);
   });
 
-  test('a path outside the allow-list is refused before it is sent', async () => {
-    // Not reachable through a tool — which is the point. It is checked here by
-    // asking for a bill id shaped like a path, because that is the one place a
-    // caller's string reaches the URL, and the guard has to hold there.
+  test('a bill id shaped like a path never becomes part of a URL', async () => {
+    // What turns it away is the lookup: only an id the archive itself returned
+    // ever becomes part of a path. The allow-list stands behind that and is not
+    // reached from here; the next test is the one that reaches it.
     const before = mock.state.calls.length;
     const { isError } = await srv.call('ebill_download_bill', {
       bill_id: '../../api/v1/standing-approvals',
@@ -68,6 +68,19 @@ describe('it cannot move money', () => {
     const after = mock.state.calls.slice(before);
     assert.ok(!after.some(c => c.includes('standing-approvals')),
       `a caller's string walked out of the archive: ${after}`);
+  });
+
+  test('the allow-list itself refuses a path, and nothing is sent', async () => {
+    // The test above passes with the check in get() deleted. This one does not.
+    // `status` goes into the query as it came, and the payments entry of the
+    // list admits no fragment, so a status that carries one builds a path the
+    // list has to refuse. Without the check the request goes out, and the
+    // fixture counts it.
+    const before = mock.state.calls.length;
+    const { raw, isError } = await srv.call('ebill_list_bills', { status: 'open#' });
+    assert.ok(isError, raw);
+    assert.match(raw, /refused: \/ebill-portal\/api\/v1\/payments is not one of the paths this server may read/, raw);
+    assert.deepEqual(mock.state.calls.slice(before), [], 'a path the list refuses was sent all the same');
   });
 
   test('the fixture would notice a POST, so the assertion above means something', async () => {
