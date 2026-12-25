@@ -178,6 +178,9 @@ describe('it says when it cannot know', () => {
     assert.ok(isError);
     assert.match(raw, /no browser is listening/, raw);
     assert.match(raw, /ebill_open/, 'never named the way out');
+    // One sentence, closed: what the browser library wrote below its first line
+    // is left out where the sentence is made, not cut off with its end.
+    assert.match(raw, /^[^\n]+\)$/, raw);
   });
 
   test('a window that is already up is not opened a second time', async () => {
@@ -288,10 +291,51 @@ describe('nothing sensitive leaves the process', () => {
       results.push((await srv.call(name, args)).raw);
     }
     const blob = results.join('\n') + srv.stderr();
-    // The session lives in the browser and is applied by it; nothing here ever
-    // holds a token, and the way to keep that true is to check.
+    // The session lives in the browser and is applied by it to each of these
+    // reads. The way to keep it out of the answers is to check.
     assert.ok(!/set-cookie|sessionid=|bearer /i.test(blob), `something session-shaped surfaced:\n${blob.slice(0, 400)}`);
+    assert.ok(!blob.includes(mock.session), 'the session of the browser surfaced');
     assert.equal(srv.stderr(), '', 'the server logs nothing at all on stderr');
+  });
+
+  // What a failure may look like in an answer: one line that says something.
+  // Below its first line a browser library repeats the request that failed,
+  // headers and all.
+  const oneLine = (what, said) => {
+    assert.match(said, /^[^\n]{10,}$/, `${what}: not one line that says something`);
+    assert.doesNotMatch(said, /call log|cookie|user-agent/i, `${what}: the request is in the answer`);
+    assert.ok(!said.includes(mock.session), `${what}: the session is in the answer`);
+  };
+
+  test('a PDF that got no answer is reported in one line, without the session its request carried', async () => {
+    // The one request this process sends itself, with the session cookie on it.
+    mock.state.hangUp = /payment-pdfs/;
+    const before = mock.state.withSession.length;
+    try {
+      const one = await srv.call('ebill_download_bill', { bill_id: 'bc-001', output_path: `${srv.scratch}/none.pdf` });
+      assert.ok(one.isError, one.raw);
+      oneLine('ebill_download_bill', one.raw);
+      const all = await srv.call('ebill_download_all', { output_dir: `${srv.scratch}/none` });
+      assert.equal(all.data.failed.length, 2, all.raw);
+      for (const f of all.data.failed) oneLine(`ebill_download_all, ${f.id}`, f.why);
+      // The requests did bring the session. It is the answers that must not.
+      const sent = mock.state.withSession.slice(before).filter(p => p.includes('payment-pdfs'));
+      assert.equal(sent.length, 3, `the session was on ${sent.length} of 3 requests`);
+    } finally {
+      mock.state.hangUp = null;
+    }
+    assert.equal(srv.stderr(), '', 'the server logs nothing at all on stderr');
+  });
+
+  test('a read that got no answer is reported in one line as well', async () => {
+    mock.state.hangUp = /\/api\/v1\/user$/;
+    try {
+      const { raw, isError } = await srv.call('ebill_status');
+      assert.ok(isError, raw);
+      oneLine('ebill_status', raw);
+    } finally {
+      mock.state.hangUp = null;
+    }
   });
 
   test('settings report the configuration without inventing a bank', async () => {

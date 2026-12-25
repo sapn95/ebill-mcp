@@ -12,6 +12,10 @@ import { createServer } from 'node:http';
 
 export const PDF_BYTES = '%PDF-1.7 fixture-bill\n%%EOF\n';
 
+// The session the browser holds once somebody has logged in. Made up, and here
+// so that a test can look for it where it must not turn up.
+const SESSION = 'ebill_fixture_session=made-up-by-the-fixture';
+
 // Names and amounts are invented. A fixture that carried a real biller and a
 // real reference number would be the thing the hygiene scan exists to catch.
 const bills = [
@@ -32,6 +36,8 @@ const bills = [
 export function start() {
   const state = {
     calls: [],              // "METHOD /path" in order, query included
+    withSession: [],        // the paths among them whose request brought the session along
+    hangUp: null,           // a pattern: a request it matches gets no answer, the connection is dropped
     bills: bills.map(b => ({ ...b })),
     // Flip to make the archive long enough that one page is not all of it.
     pageOverride: null,
@@ -48,9 +54,9 @@ export function start() {
     pageBase: null,
   };
 
-  const send = (res, code, body, type = 'application/json') => {
+  const send = (res, code, body, type = 'application/json', headers = {}) => {
     const b = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
-    res.writeHead(code, { 'content-type': type, 'content-length': Buffer.byteLength(b) });
+    res.writeHead(code, { 'content-type': type, 'content-length': Buffer.byteLength(b), ...headers });
     res.end(b);
   };
 
@@ -58,6 +64,8 @@ export function start() {
     const url = new URL(req.url, 'http://x');
     const p = url.pathname;
     state.calls.push(`${req.method} ${req.url}`);
+    if ((req.headers.cookie || '').includes(SESSION)) state.withSession.push(req.url);
+    if (state.hangUp?.test(req.url)) return req.socket.destroy();
 
     // Nothing here answers anything but GET, and a fixture that quietly took a
     // POST would let a server that had learned to send one look correct.
@@ -107,7 +115,8 @@ export function start() {
     // the tab has to be a page it can run a fetch from, and a JSON body is not.
     if (p.startsWith('/ebill-portal/ui/')) {
       const base = state.pageBase ? `<base href="${state.pageBase}">` : '';
-      return send(res, 200, `<!doctype html><title>eBill</title>${base}<body>fixture</body>`, 'text/html; charset=utf-8');
+      return send(res, 200, `<!doctype html><title>eBill</title>${base}<body>fixture</body>`, 'text/html; charset=utf-8',
+        { 'set-cookie': `${SESSION}; Path=/; HttpOnly` });
     }
     // The trap, and the reason this fixture exists at all: everything else under
     // the app's prefix is 200 + the shell, never a 404.
@@ -120,6 +129,7 @@ export function start() {
       const { port } = server.address();
       resolve({
         state,
+        session: SESSION,
         base: `http://127.0.0.1:${port}`,
         page: `http://127.0.0.1:${port}/ebill-portal/ui/payments/completed`,
         close: () => new Promise(r => server.close(r)),

@@ -75,6 +75,18 @@ const STATUSES = ['done', 'open'];
 const DEBUG = !!process.env.EBILL_DEBUG;
 const trace = (...a) => { if (DEBUG) process.stderr.write(a.join(' ') + '\n'); };
 
+// What an error says, as far as it may be shown: the first line of its message.
+// The lines below it are the library's notes to a developer. Playwright ends
+// the message of a failed call with a call log, and for a request that log is
+// every header that went out and came back, the portal's session among them.
+// And the text of an error ends up as the text of a tool's answer.
+const firstLine = e => String(e?.message || e).trim().split(/\r?\n/)[0];
+// The same as an error of our own, for where the library's error must not go
+// on at all. It repeats the log in its stack and in a property beside the
+// message, so a shorter message alone would not clean it, and passing it along
+// as the `cause` would bring all of it back.
+const quiet = e => new Error(firstLine(e));
+
 // --- the browser the user logged in with ------------------------------------
 
 // Resolved once and reused. Connecting over CDP is cheap, but each connection is
@@ -121,7 +133,7 @@ async function withPortal(fn) {
   try {
     browser = await pw.chromium.connectOverCDP(CDP, { timeout: 10000 });
   } catch (e) {
-    throw new Error(`no browser is listening at ${CDP} — run ebill_open and log in first (${e.message})`, { cause: e });
+    throw new Error(`no browser is listening at ${CDP} — run ebill_open and log in first (${firstLine(e)})`, { cause: e });
   }
   try {
     const ctx = browser.contexts()[0];
@@ -152,8 +164,8 @@ async function get(page, path) {
   // With the address written out, a tab that has moved to another origin ends
   // the call: the browser hands no answer over across origins.
   const r = await page.evaluate(async address => {
-    // credentials: 'include' hands the browser's session cookie to the request,
-    // so no token ever reaches this process. There is nothing here to leak.
+    // credentials: 'include' has the browser put its session cookie on the
+    // request, so the cookie stays in the browser. fetchPdf is the exception.
     const res = await fetch(address, { credentials: 'include', headers: { Accept: 'application/json' } });
     const text = await res.text();
     return { status: res.status, type: res.headers.get('content-type') || '', text };
@@ -220,10 +232,19 @@ async function listBills(page, want, limit) {
 // The PDF is not under /api/. It is the query parameter the bundled pdf.js
 // viewer is loaded with, and the filename out of the record is part of the path
 // — not derivable, not optional, and it has to be URL-encoded.
+//
+// It is also the one request that does not run inside the tab. Playwright sends
+// it from this process, with the session cookie it asks the browser for, and an
+// error it throws quotes that request. So none of them leaves here as it came.
 async function fetchPdf(ctx, id, fileName) {
   const url = `${BASE}${PDFS}/${encodeURIComponent(id)}/${encodeURIComponent(fileName)}`;
-  const r = await ctx.request.get(url, { timeout: 60000 });
-  const body = await r.body();
+  let r, body;
+  try {
+    r = await ctx.request.get(url, { timeout: 60000 });
+    body = await r.body();
+  } catch (e) {
+    throw quiet(e);
+  }
   // Checked by its bytes, never by its status. Every wrong guess at this path
   // answers 200, so a probe that reads status codes reports success and is
   // wrong about all of them.
@@ -497,7 +518,8 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
   try {
     return await callTool(req);
   } catch (e) {
-    return { content: [{ type: 'text', text: 'ERROR: ' + (e.message || String(e)) }], isError: true };
+    // The one line, whatever failed: see firstLine.
+    return { content: [{ type: 'text', text: 'ERROR: ' + firstLine(e) }], isError: true };
   }
 });
 
