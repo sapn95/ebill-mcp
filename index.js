@@ -95,10 +95,27 @@ function playwright() {
   return pwLib;
 }
 
+// Which tab is the portal's. The reads below are fetches run inside the tab, and
+// what they bring back is returned as the user's bills. The test used to be "the
+// address contains ebill-portal", which a path or a query string on any site
+// satisfies: a search page, a link somebody was sent. So it is the origin of
+// EBILL_BASE_URL, compared as an origin and never as text. An address without
+// one (a blank tab, a page of the browser's own) is nobody's.
+const originOf = url => {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.origin : null;
+  } catch { return null; }
+};
+const PORTAL_ORIGIN = originOf(BASE);
+
 // Disconnecting a CDP client leaves the window standing, which is the whole
 // point: one login, many calls. Closing the browser object here does NOT close
 // the user's window — that distinction is what makes this usable at all.
 async function withPortal(fn) {
+  if (!PORTAL_ORIGIN) {
+    throw new Error(`EBILL_BASE_URL is not an http(s) address (${BASE}) — without the portal's origin its tab cannot be told from any other`);
+  }
   const pw = await playwright();
   let browser;
   try {
@@ -109,9 +126,12 @@ async function withPortal(fn) {
   try {
     const ctx = browser.contexts()[0];
     if (!ctx) throw new Error('the browser has no context — is it still starting?');
-    const page = ctx.pages().find(p => p.url().includes('ebill-portal'));
+    const page = ctx.pages().find(p => originOf(p.url()) === PORTAL_ORIGIN);
     if (!page) {
-      throw new Error('no eBill tab is open in that window — log in to e-banking and open eBill, then try again');
+      // The origin is named, because it is what was looked for: somebody whose
+      // bank opens eBill on another address has the tab in front of them, and
+      // only this sentence can tell them why it does not count.
+      throw new Error(`no eBill tab is open in that window, meaning one on ${PORTAL_ORIGIN} (EBILL_BASE_URL) — log in to e-banking and open eBill, then try again`);
     }
     return await fn({ page, ctx, browser });
   } finally {
@@ -127,13 +147,17 @@ async function get(page, path) {
     throw new Error(`refused: ${path.split('?')[0]} is not one of the paths this server may read`);
   }
   trace('GET', path);
-  const r = await page.evaluate(async p => {
+  // The whole address and not just the path. A path is resolved by the page, so
+  // it goes wherever the tab is by then, and a listing is several reads long.
+  // With the address written out, a tab that has moved to another origin ends
+  // the call: the browser hands no answer over across origins.
+  const r = await page.evaluate(async address => {
     // credentials: 'include' hands the browser's session cookie to the request,
     // so no token ever reaches this process. There is nothing here to leak.
-    const res = await fetch(p, { credentials: 'include', headers: { Accept: 'application/json' } });
+    const res = await fetch(address, { credentials: 'include', headers: { Accept: 'application/json' } });
     const text = await res.text();
     return { status: res.status, type: res.headers.get('content-type') || '', text };
-  }, path);
+  }, PORTAL_ORIGIN + path);
   if (r.status === 401 || r.status === 403) {
     throw new Error(`the portal answered ${r.status} — the e-banking session has expired; log in again and retry`);
   }
