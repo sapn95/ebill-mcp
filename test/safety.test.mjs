@@ -52,10 +52,10 @@ describe('it cannot move money', () => {
     assert.deepEqual(touched, [], `reached something that changes state: ${touched}`);
   });
 
-  test('a path outside the allow-list is refused before it is sent', async () => {
-    // Not reachable through a tool — which is the point. It is checked here by
-    // asking for a bill id shaped like a path, because that is the one place a
-    // caller's string reaches the URL, and the guard has to hold there.
+  test('a bill id shaped like a path never becomes part of a URL', async () => {
+    // What turns it away is the lookup: only an id the archive itself returned
+    // ever becomes part of a path. The allow-list stands behind that and is not
+    // reached from here; the next test is the one that reaches it.
     const before = mock.state.calls.length;
     const { isError } = await srv.call('ebill_download_bill', {
       bill_id: '../../api/v1/standing-approvals',
@@ -68,12 +68,11 @@ describe('it cannot move money', () => {
   });
 
   test('the allow-list itself refuses a path, and nothing is sent', async () => {
-    // The test above never reaches the list: a path-shaped id is turned away by
-    // the id lookup, and it passed with the check in get() deleted. This one
-    // reaches it. `status` goes into the query as it came, and the payments
-    // entry of the list admits no fragment, so a status that carries one
-    // builds a path the list has to refuse. Without the check the request
-    // goes out, and the fixture counts it.
+    // The test above passes with the check in get() deleted. This one does not.
+    // `status` goes into the query as it came, and the payments entry of the
+    // list admits no fragment, so a status that carries one builds a path the
+    // list has to refuse. Without the check the request goes out, and the
+    // fixture counts it.
     const before = mock.state.calls.length;
     const { raw, isError } = await srv.call('ebill_list_bills', { status: 'open#' });
     assert.ok(isError, raw);
